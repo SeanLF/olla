@@ -27,6 +27,12 @@ const (
 	// request body to match what the selected backend expects
 	ContextModelAliasMapKey = "model_alias_map"
 
+	// ContextAliasModelChainKey stores the alias's ordered []string of actual model names.
+	// It enables same-endpoint next-model failover: when a backend returns a retryable
+	// status (e.g. 429), the proxy rewrites the request body to the next model in this
+	// chain and re-dispatches to the same endpoint instead of streaming the failure.
+	ContextAliasModelChainKey = "alias_model_chain"
+
 	// ContextInputTokensKey carries a prompt token estimate through the translation
 	// pipeline so the streaming translator can populate input_tokens in message_start
 	// before the upstream usage chunk arrives (which only comes at the end of the stream).

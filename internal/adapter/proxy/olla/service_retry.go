@@ -1,9 +1,11 @@
 package olla
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -100,33 +102,96 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 		}
 	}
 
-	proxyReq, err := s.prepareProxyRequest(ctx, r, targetURL, endpoint, stats)
-	if err != nil {
-		if cb != nil {
-			cb.RecordFailure()
+	// Buffer the request body once so each failover attempt can re-send it. The body
+	// is a one-shot reader (already alias-rewritten above), so we snapshot the bytes
+	// and hand each attempt a fresh bytes.Reader over them.
+	var bodyBytes []byte
+	if r.Body != nil {
+		var readErr error
+		bodyBytes, readErr = io.ReadAll(r.Body)
+		r.Body.Close()
+		if readErr != nil {
+			if cb != nil {
+				cb.RecordFailure()
+			}
+			s.RecordFailure(ctx, endpoint, time.Since(stats.StartTime), readErr)
+			return fmt.Errorf("failed to buffer request body: %w", readErr)
 		}
-		s.RecordFailure(ctx, endpoint, time.Since(stats.StartTime), err)
-		return fmt.Errorf("failed to create proxy request: %w", err)
 	}
 
-	rlog.Debug("making round-trip request", "target", targetURL.String())
-	backendStart := time.Now()
-	resp, err := transport.RoundTrip(proxyReq)
-	stats.BackendResponseMs = time.Since(backendStart).Milliseconds()
+	// Determine the ordered same-endpoint failover chain. Without an alias chain in
+	// context this is a single entry, preserving today's exact behaviour.
+	attempts := failoverModels(ctx, endpoint)
 
-	if err != nil {
-		if cb != nil {
-			cb.RecordFailure()
+	// Failover loop: try each model in the chain against the SAME endpoint. On a
+	// retryable status (e.g. 429) with a further model available, rewrite the body
+	// and re-dispatch — nothing is committed to the client until a final response is
+	// chosen, so streaming/SSE for the winning response is unaffected.
+	var resp *http.Response
+	for i, model := range attempts {
+		// Build a fresh body for this attempt with the model field rewritten to the
+		// attempt's actual model (no-op rewrite when model is empty).
+		attemptBody := core.RewriteModelInBody(bodyBytes, model)
+		r.Body = io.NopCloser(bytes.NewReader(attemptBody))
+		r.ContentLength = int64(len(attemptBody))
+
+		proxyReq, prepErr := s.prepareProxyRequest(ctx, r, targetURL, endpoint, stats)
+		if prepErr != nil {
+			if cb != nil {
+				cb.RecordFailure()
+			}
+			s.RecordFailure(ctx, endpoint, time.Since(stats.StartTime), prepErr)
+			return fmt.Errorf("failed to create proxy request: %w", prepErr)
 		}
-		// Don't log as error if it's a connection failure - the retry handler will handle it
-		if core.IsConnectionError(err) {
-			rlog.Debug("round-trip connection failed", "error", err)
-		} else {
-			rlog.Error("round-trip failed", "error", err)
+
+		// The body is an io.NopCloser(*bytes.Reader), whose length net/http cannot
+		// auto-detect, so proxyReq.ContentLength defaults to 0 and the request would
+		// be sent chunked (no Content-Length header). Set it explicitly so backends
+		// that read Content-Length see the real body rather than an empty one.
+		proxyReq.ContentLength = int64(len(attemptBody))
+
+		rlog.Debug("making round-trip request", "target", targetURL.String())
+		backendStart := time.Now()
+		rtResp, rtErr := transport.RoundTrip(proxyReq)
+		stats.BackendResponseMs = time.Since(backendStart).Milliseconds()
+
+		if rtErr != nil {
+			if cb != nil {
+				cb.RecordFailure()
+			}
+			// Don't log as error if it's a connection failure - the retry handler will handle it
+			if core.IsConnectionError(rtErr) {
+				rlog.Debug("round-trip connection failed", "error", rtErr)
+			} else {
+				rlog.Error("round-trip failed", "error", rtErr)
+			}
+			s.RecordFailure(ctx, endpoint, time.Since(stats.StartTime), rtErr)
+			duration := time.Since(stats.StartTime)
+			return common.MakeUserFriendlyError(rtErr, duration, "backend", cfg.GetResponseTimeout())
 		}
-		s.RecordFailure(ctx, endpoint, time.Since(stats.StartTime), err)
-		duration := time.Since(stats.StartTime)
-		return common.MakeUserFriendlyError(err, duration, "backend", cfg.GetResponseTimeout())
+
+		// If the backend returned a retryable status and the alias chain has a further
+		// model, fail over to it on this same endpoint. The 429 check happens BEFORE any
+		// header copy or WriteHeader, so the client sees nothing until the chain settles.
+		if retryOnStatus[rtResp.StatusCode] && i < len(attempts)-1 {
+			nextModel := attempts[i+1]
+			rlog.Info("429 failover",
+				"from_model", model,
+				"to_model", nextModel,
+				"endpoint", endpoint.Name,
+				"status", rtResp.StatusCode)
+			if ctxLogger != nil {
+				ctxLogger.Info("429 failover",
+					"from_model", model,
+					"to_model", nextModel,
+					"endpoint", endpoint.Name)
+			}
+			rtResp.Body.Close()
+			continue
+		}
+
+		resp = rtResp
+		break
 	}
 	defer resp.Body.Close()
 
@@ -225,6 +290,38 @@ func (s *Service) proxyToSingleEndpoint(ctx context.Context, w http.ResponseWrit
 	}
 
 	return nil
+}
+
+// retryOnStatus lists backend HTTP status codes that trigger same-endpoint,
+// next-model failover for alias-resolved requests.
+// TODO: make configurable via retry_on_status
+var retryOnStatus = map[int]bool{429: true}
+
+// failoverModels returns the ordered list of actual model names to try for this
+// endpoint, starting with the model currently selected for it. When the alias's
+// ordered chain is present in context, the returned slice is the suffix of that
+// chain beginning at the current model, so callers fail over to subsequent models
+// on the same endpoint. Returns a single-element slice (today's behaviour, with an
+// empty string meaning "don't rewrite") when no chain is configured.
+func failoverModels(ctx context.Context, endpoint *domain.Endpoint) []string {
+	aliasMap, _ := ctx.Value(constants.ContextModelAliasMapKey).(map[string]string)
+	current := aliasMap[endpoint.GetURLString()]
+
+	chain, _ := ctx.Value(constants.ContextAliasModelChainKey).([]string)
+	if len(chain) == 0 {
+		return []string{current}
+	}
+
+	// Start at the current model's position so we only fail over to models that
+	// come after it in the alias's ordered list.
+	start := 0
+	for i, m := range chain {
+		if m == current {
+			start = i
+			break
+		}
+	}
+	return chain[start:]
 }
 
 // ProxyRequestWithRetry is an alias for ProxyRequestToEndpointsWithRetry

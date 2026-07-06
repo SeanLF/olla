@@ -600,6 +600,14 @@ func (a *Application) resolveAliasEndpoints(ctx context.Context, profile *domain
 	// store the rewrite map in the profile for use during request proxying
 	profile.SetInspectionMeta(constants.ContextModelAliasMapKey, endpointToModel)
 
+	// also store the alias's ordered actual-model list so the proxy can fail over to
+	// the next model on the same endpoint when a backend returns a retryable status
+	if a.aliasResolver != nil {
+		if chain := a.aliasResolver.GetActualModels(aliasName); len(chain) > 0 {
+			profile.SetInspectionMeta(constants.ContextAliasModelChainKey, chain)
+		}
+	}
+
 	// set routing decision so downstream headers/metrics stay consistent
 	profile.RoutingDecision = ports.NewRoutingDecision("alias", ports.RoutingActionRouted,
 		fmt.Sprintf("alias %q resolved to %d endpoint(s)", aliasName, len(aliasEndpoints)))

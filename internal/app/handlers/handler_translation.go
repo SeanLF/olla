@@ -495,6 +495,15 @@ func (a *Application) prepareProxyContext(ctx context.Context, r *http.Request, 
 				r = r.WithContext(ctx)
 			}
 		}
+
+		// pass the alias's ordered actual-model list through context so the proxy can
+		// fail over to the next model on the same endpoint on a retryable status
+		if chainRaw, ok := pr.profile.InspectionMeta.Load(constants.ContextAliasModelChainKey); ok {
+			if chain, ok := chainRaw.([]string); ok {
+				ctx = context.WithValue(ctx, constants.ContextAliasModelChainKey, chain)
+				r = r.WithContext(ctx)
+			}
+		}
 	}
 
 	return ctx, r
